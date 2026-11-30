@@ -2,6 +2,9 @@ import {
   Ingredient,
   MenuItem,
   Transaction,
+  TransactionStatus,
+  PaymentMethod,
+  OpenBillGroup,
   StockLog,
   StoreSettings,
   StockStatus,
@@ -132,6 +135,16 @@ function mapDbBowlOrderToFrontend(row: any): BowlOrder {
   };
 }
 
+function extractOpenBillTag(notes?: string | null): string | undefined {
+  if (!notes) return undefined;
+  const match = notes.match(/\[OPEN_BILL:\s*([^\]]+)\]/i);
+  return match && match[1] ? match[1].trim() : undefined;
+}
+
+function hasUnpaidTag(notes?: string | null): boolean {
+  return Boolean(notes && /\[STATUS:BELUM_BAYAR\]/i.test(notes));
+}
+
 function mapDbTransactionToFrontend(row: any): Transaction {
   const items = (row.transaction_items || []).map((it: any) => ({
     menuItemId: it.menu_item_id || 'menu-prasmanan',
@@ -148,6 +161,14 @@ function mapDbTransactionToFrontend(row: any): Transaction {
     notes: it.item_notes || '',
   }));
 
+  const resolvedGroup = row.group_tab_name || extractOpenBillTag(row.notes);
+  const resolvedStatus: TransactionStatus =
+    row.status === 'Belum Bayar' || hasUnpaidTag(row.notes)
+      ? 'Belum Bayar'
+      : row.status === 'Batal'
+      ? 'Batal'
+      : 'Selesai';
+
   return {
     id: row.id,
     invoiceNumber: row.invoice_number,
@@ -158,7 +179,9 @@ function mapDbTransactionToFrontend(row: any): Transaction {
     paymentMethod: row.payment_method || 'Tunai',
     cashReceived: row.cash_received != null ? Number(row.cash_received) : undefined,
     change: row.change_amount != null ? Number(row.change_amount) : undefined,
-    status: row.status || 'Selesai',
+    status: resolvedStatus,
+    groupTabName: resolvedGroup || undefined,
+    paidAt: row.paid_at || undefined,
     notes: row.notes || undefined,
   };
 }
@@ -431,20 +454,27 @@ export function getTransactions(): Transaction[] {
  * di tabel `ingredients`, mencatat mutasi `stock_logs`, dan memotong stok `menu_items` minuman.
  */
 export async function createTransaction(
-  txData: Omit<Transaction, 'id' | 'invoiceNumber' | 'date' | 'status'>
+  txData: Omit<Transaction, 'id' | 'invoiceNumber' | 'date' | 'status'> & {
+    status?: TransactionStatus;
+    groupTabName?: string;
+  }
 ): Promise<Transaction> {
   const currentTransactions = getTransactions();
   const randSuffix = Math.floor(1000 + Math.random() * 9000);
   const newInvoice = `TR-48-${Date.now().toString().slice(-4)}${randSuffix}`;
   const nowIso = new Date().toISOString();
   const newTxUuid = generateUuid();
+  const desiredStatus: TransactionStatus = txData.status || 'Selesai';
+  const cleanGroupTab = txData.groupTabName?.trim() || undefined;
 
   const newTransaction: Transaction = {
     ...txData,
     id: newTxUuid,
     invoiceNumber: newInvoice,
     date: nowIso,
-    status: 'Selesai',
+    status: desiredStatus,
+    groupTabName: cleanGroupTab,
+    paidAt: desiredStatus === 'Selesai' ? nowIso : undefined,
   };
 
   const updatedTransactions = [newTransaction, ...currentTransactions];
@@ -553,25 +583,68 @@ export async function createTransaction(
       const isDibungkus =
         newTransaction.notes && newTransaction.notes.toLowerCase().includes('dibungkus');
 
-      const { data: txRow, error: txErr } = await supabase
+      const baseInsertPayload = {
+        id: newTxUuid,
+        invoice_number: newInvoice,
+        customer_name: newTransaction.customerName || 'Pelanggan',
+        dine_type: isDibungkus ? 'Dibungkus' : 'Makan di Sini',
+        total_amount: Number(newTransaction.totalAmount) || 0,
+        payment_method: newTransaction.paymentMethod || 'Tunai',
+        cash_received:
+          desiredStatus === 'Belum Bayar'
+            ? 0
+            : newTransaction.cashReceived != null
+            ? Number(newTransaction.cashReceived)
+            : Number(newTransaction.totalAmount) || 0,
+        change_amount: newTransaction.change != null ? Number(newTransaction.change) : 0,
+        status: desiredStatus,
+        group_tab_name: cleanGroupTab || null,
+        paid_at: desiredStatus === 'Selesai' ? nowIso : null,
+        notes: newTransaction.notes || '',
+      };
+
+      let { data: txRow, error: txErr } = await supabase
         .from('transactions')
-        .insert({
-          id: newTxUuid,
-          invoice_number: newInvoice,
-          customer_name: newTransaction.customerName || 'Pelanggan',
-          dine_type: isDibungkus ? 'Dibungkus' : 'Makan di Sini',
-          total_amount: Number(newTransaction.totalAmount) || 0,
-          payment_method: newTransaction.paymentMethod || 'Tunai',
-          cash_received:
-            newTransaction.cashReceived != null
-              ? Number(newTransaction.cashReceived)
-              : Number(newTransaction.totalAmount) || 0,
-          change_amount: newTransaction.change != null ? Number(newTransaction.change) : 0,
-          status: newTransaction.status || 'Selesai',
-          notes: newTransaction.notes || '',
-        })
+        .insert(baseInsertPayload)
         .select('id')
         .single();
+
+      // Fallback kompatibel jika skema Supabase belum menjalankan open_bill_migration.sql
+      if (txErr && (desiredStatus === 'Belum Bayar' || cleanGroupTab)) {
+        const fallbackNotes = [
+          newTransaction.notes || '',
+          desiredStatus === 'Belum Bayar' ? '[STATUS:BELUM_BAYAR]' : '',
+          cleanGroupTab ? `[OPEN_BILL: ${cleanGroupTab}]` : '',
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .trim();
+
+        const retry = await supabase
+          .from('transactions')
+          .insert({
+            id: newTxUuid,
+            invoice_number: newInvoice,
+            customer_name: newTransaction.customerName || 'Pelanggan',
+            dine_type: isDibungkus ? 'Dibungkus' : 'Makan di Sini',
+            total_amount: Number(newTransaction.totalAmount) || 0,
+            payment_method: newTransaction.paymentMethod || 'Tunai',
+            cash_received:
+              desiredStatus === 'Belum Bayar'
+                ? 0
+                : newTransaction.cashReceived != null
+                ? Number(newTransaction.cashReceived)
+                : Number(newTransaction.totalAmount) || 0,
+            change_amount: newTransaction.change != null ? Number(newTransaction.change) : 0,
+            status: 'Selesai',
+            notes: fallbackNotes,
+          })
+          .select('id')
+          .single();
+
+        txRow = retry.data;
+        txErr = retry.error;
+      }
 
       if (txErr) {
         console.error('⚠️ [Supabase] Gagal menyimpan transaksi kasir:', txErr.message);
@@ -819,4 +892,172 @@ export async function completeBowlOrder(
     const { error } = await supabase.from('bowl_orders').update(updatePayload).eq('id', id);
     if (error) console.error('⚠️ [Supabase] Gagal update status bowl_orders:', error);
   }
+}
+
+
+// ==================== OPEN BILL (TAGIHAN GRUP / MEJA TERBUKA) ====================
+
+export function getOpenBillGroups(sourceTransactions?: Transaction[]): OpenBillGroup[] {
+  const list = sourceTransactions || getTransactions();
+  const groupMap = new Map<string, { displayName: string; transactions: Transaction[] }>();
+
+  list
+    .filter((tx) => tx.status === 'Belum Bayar')
+    .forEach((tx) => {
+      const displayName = (tx.groupTabName || tx.customerName || 'Tanpa Grup').trim();
+      const key = displayName.toLowerCase();
+      const existing = groupMap.get(key);
+      if (existing) {
+        existing.transactions.push(tx);
+      } else {
+        groupMap.set(key, { displayName, transactions: [tx] });
+      }
+    });
+
+  return Array.from(groupMap.values())
+    .map((entry) => {
+      const sortedTx = [...entry.transactions].sort(
+        (a, b) => new Date(a.date).getTime() - new Date(b.date).getTime()
+      );
+      const totalAmount = sortedTx.reduce((sum, tx) => sum + (Number(tx.totalAmount) || 0), 0);
+      const bowlCount = sortedTx.reduce((sum, tx) => {
+        const hasSeblak = tx.items.some(
+          (it) => !it.menuItemId.startsWith('drink') && !it.notes?.toLowerCase().includes('minuman')
+        );
+        return sum + (hasSeblak ? 1 : 0);
+      }, 0);
+      const latestDate = sortedTx[sortedTx.length - 1]?.date || new Date().toISOString();
+
+      return {
+        groupTabName: entry.displayName,
+        transactions: sortedTx,
+        totalAmount,
+        bowlCount,
+        latestDate,
+      };
+    })
+    .sort((a, b) => new Date(b.latestDate).getTime() - new Date(a.latestDate).getTime());
+}
+
+export async function settleOpenBillTransactions(
+  transactionIds: string[],
+  paymentMethod: PaymentMethod = 'Tunai'
+): Promise<{ settledCount: number; totalAmount: number; receiptTx: Transaction | null }> {
+  if (!transactionIds || transactionIds.length === 0) {
+    return { settledCount: 0, totalAmount: 0, receiptTx: null };
+  }
+
+  const idSet = new Set(transactionIds);
+  const nowIso = new Date().toISOString();
+  const current = getTransactions();
+  const settledTxs: Transaction[] = [];
+
+  const updated = current.map((tx) => {
+    if (!idSet.has(tx.id)) return tx;
+    const cleanedNotes = (tx.notes || '').replace(/\[STATUS:BELUM_BAYAR\]\s*/gi, '').trim();
+    const settled: Transaction = {
+      ...tx,
+      status: 'Selesai',
+      paymentMethod,
+      cashReceived: tx.totalAmount,
+      change: 0,
+      paidAt: nowIso,
+      notes: cleanedNotes || undefined,
+    };
+    settledTxs.push(settled);
+    return settled;
+  });
+
+  localStorage.setItem(STORAGE_KEYS.TRANSACTIONS, JSON.stringify(updated));
+
+  if (isSupabaseConfigured()) {
+    const cloudIds = transactionIds.filter((id) => UUID_REGEX.test(id));
+    if (cloudIds.length > 0) {
+      const { error } = await supabase
+        .from('transactions')
+        .update({
+          status: 'Selesai',
+          payment_method: paymentMethod,
+          paid_at: nowIso,
+        })
+        .in('id', cloudIds);
+
+      if (error) {
+        // Fallback jika kolom paid_at belum dimigrasi
+        await Promise.all(
+          settledTxs
+            .filter((t) => UUID_REGEX.test(t.id))
+            .map((t) =>
+              supabase
+                .from('transactions')
+                .update({
+                  status: 'Selesai',
+                  payment_method: paymentMethod,
+                  cash_received: t.totalAmount,
+                  notes: t.notes || '',
+                })
+                .eq('id', t.id)
+            )
+        );
+      }
+    }
+  }
+
+  if (settledTxs.length === 0) {
+    return { settledCount: 0, totalAmount: 0, receiptTx: null };
+  }
+
+  const totalAmount = settledTxs.reduce((sum, tx) => sum + (Number(tx.totalAmount) || 0), 0);
+  const groupName = settledTxs[0].groupTabName || settledTxs[0].customerName || 'Grup Pelanggan';
+  const combinedItems = settledTxs.flatMap((tx) => tx.items);
+
+  const receiptTx: Transaction = {
+    id: `rekap-${Date.now()}`,
+    invoiceNumber:
+      settledTxs.length === 1
+        ? settledTxs[0].invoiceNumber
+        : `REKAP-${settledTxs.length}TRX-${Date.now().toString().slice(-4)}`,
+    date: nowIso,
+    customerName: groupName,
+    groupTabName: groupName,
+    items: combinedItems,
+    totalAmount,
+    paymentMethod,
+    cashReceived: totalAmount,
+    change: 0,
+    status: 'Selesai',
+    paidAt: nowIso,
+    notes: `[REKAP_OPEN_BILL] Grup: ${groupName} | ${settledTxs.length} Nota`,
+  };
+
+  return { settledCount: settledTxs.length, totalAmount, receiptTx };
+}
+
+export async function addDrinksToOpenBill(
+  groupTabName: string,
+  drinks: { id: string; name: string; price: number; qty: number }[]
+): Promise<Transaction> {
+  const validDrinks = drinks.filter((d) => d.qty > 0);
+  const items = validDrinks.map((d) => ({
+    menuItemId: d.id,
+    menuItemName: d.name,
+    quantity: d.qty,
+    price: d.price,
+    levelPedas: 0,
+    toppings: [],
+    subtotal: d.price * d.qty,
+    notes: 'Minuman Tambahan (Open Bill)',
+  }));
+
+  const totalAmount = items.reduce((sum, it) => sum + it.subtotal, 0);
+
+  return createTransaction({
+    customerName: groupTabName,
+    groupTabName,
+    status: 'Belum Bayar',
+    items,
+    totalAmount,
+    paymentMethod: 'Tunai',
+    notes: `[Tambahan Open Bill] Grup: ${groupTabName}`,
+  });
 }

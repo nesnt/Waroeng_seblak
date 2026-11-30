@@ -279,6 +279,12 @@ export function generateEscPosBytes(
       .replace(/\s*\(\s*mangkuk[:\s]*#?[^)]+\)/i, '')
       .trim() || 'Pelanggan Umum';
 
+  if (transaction.groupTabName) {
+    addText(`Grup/Meja   : ${transaction.groupTabName}\n`);
+    addText(
+      `Status      : ${transaction.status === 'Belum Bayar' ? 'BELUM LUNAS (OPEN BILL)' : 'LUNAS'}\n`
+    );
+  }
   addText(`No. Mangkuk : ${bowlNumber}\n`);
   addText(`Pelanggan   : ${cleanCustomerName}\n`);
   addText(`Makan di    : ${dineType}\n`);
