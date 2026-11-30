@@ -28,6 +28,11 @@ import {
   LogOut,
   Printer,
   Loader2,
+  Users,
+  Receipt,
+  CheckSquare,
+  Square,
+  Wallet,
 } from 'lucide-react';
 import {
   Ingredient,
@@ -38,6 +43,7 @@ import {
   BowlOrder,
   SelectedTopping,
   Transaction,
+  OpenBillGroup,
 } from '../types';
 import { formatRupiah } from '../utils/formatters';
 import { IngredientImage } from './IngredientIllustration';
@@ -49,6 +55,11 @@ import {
   completeBowlOrder,
   fetchBowlOrdersFromSupabase,
   subscribeToBowlOrders,
+  getTransactions,
+  fetchTransactionsFromSupabase,
+  getOpenBillGroups,
+  settleOpenBillTransactions,
+  addDrinksToOpenBill,
 } from '../services/storage';
 import { TOPPING_OPTIONS } from '../data/dummyData';
 
@@ -64,6 +75,7 @@ interface CashierRecordViewProps {
 
 type CashierStep =
   | 'select_mode'
+  | 'open_bills'
   | 'auto_bowl_list'
   | 'bowl_number'
   | 'customer_identity'
@@ -236,6 +248,7 @@ export const CashierRecordView: React.FC<CashierRecordViewProps> = ({
 }) => {
   const [step, setStep] = useState<CashierStep>('select_mode');
   const [recordMode, setRecordMode] = useState<RecordMode>('manual');
+  const [isDrinkOnlyMode, setIsDrinkOnlyMode] = useState<boolean>(false);
 
   // Daftar antrean mangkuk dari pembeli (untuk Pencatatan Otomatis)
   const [bowlOrders, setBowlOrders] = useState<BowlOrder[]>(() => getBowlOrders());
@@ -260,13 +273,35 @@ export const CashierRecordView: React.FC<CashierRecordViewProps> = ({
   const [toppingSearchQuery, setToppingSearchQuery] = useState<string>('');
   const [isCartModalOpen, setIsCartModalOpen] = useState<boolean>(false);
 
-  // Konfirmasi
+  // Konfirmasi & Open Bill (Bayar Setelah Makan)
+  const [allTransactions, setAllTransactions] = useState<Transaction[]>(() => getTransactions());
+  const [billMode, setBillMode] = useState<'open_bill' | 'paid_now'>('open_bill');
+  const [groupTabName, setGroupTabName] = useState<string>('');
+  const [expandedGroupKey, setExpandedGroupKey] = useState<string | null>(null);
+  const [selectedTxIds, setSelectedTxIds] = useState<Record<string, boolean>>({});
+  const [isSettlingBill, setIsSettlingBill] = useState<boolean>(false);
+  const [addDrinkGroupTarget, setAddDrinkGroupTarget] = useState<string | null>(null);
+  const [addDrinkQty, setAddDrinkQty] = useState<Record<string, number>>({});
+  const [isAddingDrink, setIsAddingDrink] = useState<boolean>(false);
+  const [receiptModalTitle, setReceiptModalTitle] = useState<string>('Struk Transaksi Kasir');
+  const [receiptAutoPrint, setReceiptAutoPrint] = useState<boolean>(true);
+
   const [isSubmittingTx, setIsSubmittingTx] = useState<boolean>(false);
   const [isEditingReceipt, setIsEditingReceipt] = useState<boolean>(false);
   const [createdInvoice, setCreatedInvoice] = useState<string>('');
   const [lastCreatedTransaction, setLastCreatedTransaction] = useState<Transaction | null>(null);
   const [isReceiptModalOpen, setIsReceiptModalOpen] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string>('');
+
+  const openBillGroups: OpenBillGroup[] = useMemo(
+    () => getOpenBillGroups(allTransactions),
+    [allTransactions]
+  );
+
+  const refreshTransactions = () => {
+    setAllTransactions(getTransactions());
+    fetchTransactionsFromSupabase().then(setAllTransactions);
+  };
 
   useEffect(() => {
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -275,9 +310,10 @@ export const CashierRecordView: React.FC<CashierRecordViewProps> = ({
     }
   }, [step]);
 
-  // Langganan antrean mangkuk realtime dari Supabase
+  // Langganan antrean mangkuk realtime & sinkronisasi daftar Open Bill
   useEffect(() => {
     fetchBowlOrdersFromSupabase().then(setBowlOrders);
+    fetchTransactionsFromSupabase().then(setAllTransactions);
     const unsub = subscribeToBowlOrders(setBowlOrders);
     return () => {
       unsub();
@@ -511,16 +547,21 @@ export const CashierRecordView: React.FC<CashierRecordViewProps> = ({
   // Step Konfirmasi Akhir -> Simpan Transaksi Resmi & Potong Stok Cloud
   const handleConfirmOrder = async () => {
     if (isSubmittingTx) return;
-    if (!bowlNumber.trim()) {
-      setErrorMsg('Nomor mangkuk tidak boleh kosong.');
-      return;
-    }
-    if (!customerName.trim()) {
-      setErrorMsg('Nama pemesan tidak boleh kosong.');
-      return;
-    }
-    if (totalToppingCount === 0) {
-      setErrorMsg('Belum ada topping yang dipilih.');
+    if (!isDrinkOnlyMode) {
+      if (!bowlNumber.trim()) {
+        setErrorMsg('Nomor mangkuk tidak boleh kosong.');
+        return;
+      }
+      if (!customerName.trim()) {
+        setErrorMsg('Nama pemesan tidak boleh kosong.');
+        return;
+      }
+      if (totalToppingCount === 0) {
+        setErrorMsg('Belum ada topping yang dipilih.');
+        return;
+      }
+    } else if (totalDrinkCount === 0) {
+      setErrorMsg('Pilih minimal 1 minuman terlebih dahulu.');
       return;
     }
 
@@ -535,27 +576,29 @@ export const CashierRecordView: React.FC<CashierRecordViewProps> = ({
           ? `Request (${spicyRequestText.trim() || 'Sesuai Request'})`
           : `${spicyLevel}`;
 
-      // Susun daftar SelectedTopping dengan ingredientId UUID asli agar pemotongan stok akurat
-      const expandedToppings: SelectedTopping[] = [];
-      const toppingSummaryParts: string[] = [];
+      const items: OrderItem[] = [];
 
-      toppingCatalog.forEach((top) => {
-        const qty = selectedToppings[top.id] || 0;
-        if (qty > 0) {
-          toppingSummaryParts.push(`${top.name} x${qty}`);
-          for (let i = 0; i < qty; i++) {
-            expandedToppings.push({
-              id: top.id,
-              ingredientId: top.ingredientId,
-              name: top.name,
-              price: top.price,
-            });
+      if (!isDrinkOnlyMode) {
+        // Susun daftar SelectedTopping dengan ingredientId UUID asli agar pemotongan stok akurat
+        const expandedToppings: SelectedTopping[] = [];
+        const toppingSummaryParts: string[] = [];
+
+        toppingCatalog.forEach((top) => {
+          const qty = selectedToppings[top.id] || 0;
+          if (qty > 0) {
+            toppingSummaryParts.push(`${top.name} x${qty}`);
+            for (let i = 0; i < qty; i++) {
+              expandedToppings.push({
+                id: top.id,
+                ingredientId: top.ingredientId,
+                name: top.name,
+                price: top.price,
+              });
+            }
           }
-        }
-      });
+        });
 
-      const items: OrderItem[] = [
-        {
+        items.push({
           menuItemId: 'menu-prasmanan',
           menuItemName: `Seblak Prasmanan (Mangkuk #${bowlNumber.trim()})`,
           quantity: 1,
@@ -566,8 +609,8 @@ export const CashierRecordView: React.FC<CashierRecordViewProps> = ({
           notes: `${dineType} · Kuah ${brothType} · Pedas: ${spicySummaryLabel} · Topping: ${toppingSummaryParts.join(', ')}${
             notes.trim() ? ` · Catatan: ${notes.trim()}` : ''
           }`,
-        },
-      ];
+        });
+      }
 
       activeDrinkCatalog.forEach((drink) => {
         const qty = selectedDrinks[drink.id] || 0;
@@ -580,19 +623,36 @@ export const CashierRecordView: React.FC<CashierRecordViewProps> = ({
             levelPedas: 0,
             toppings: [],
             subtotal: qty * drink.price,
-            notes: 'Minuman Tambahan',
+            notes: isDrinkOnlyMode ? 'Minuman Saja' : 'Minuman Tambahan',
           });
         }
       });
 
+      const resolvedCustomerLabel = isDrinkOnlyMode
+        ? customerName.trim() || 'Pembeli Minuman'
+        : `${customerName.trim()} (Mangkuk #${bowlNumber.trim()})`;
+
+      const resolvedGroupTab =
+        billMode === 'open_bill'
+          ? (
+              groupTabName.trim() ||
+              customerName.trim() ||
+              (isDrinkOnlyMode ? 'Pembeli Minuman' : `Mangkuk #${bowlNumber.trim()}`)
+            ).slice(0, 80)
+          : undefined;
+
       const newTx = await createTransaction({
-        customerName: `${customerName.trim()} (Mangkuk #${bowlNumber.trim()})`,
+        customerName: resolvedCustomerLabel,
         items,
         totalAmount: grandTotalPrice,
         paymentMethod: 'Tunai',
-        notes: `[Catat Kasir ${recordMode === 'auto' ? 'Otomatis' : 'Manual'}] ${dineType} | Mangkuk #${bowlNumber.trim()} | Kuah: ${brothType} | Pedas: ${spicySummaryLabel}${
-          notes.trim() ? ` | Catatan: ${notes.trim()}` : ''
-        }`,
+        status: billMode === 'open_bill' ? 'Belum Bayar' : 'Selesai',
+        groupTabName: resolvedGroupTab,
+        notes: isDrinkOnlyMode
+          ? `[Minuman Saja] ${dineType}${notes.trim() ? ` | Catatan: ${notes.trim()}` : ''}`
+          : `[Catat Kasir ${recordMode === 'auto' ? 'Otomatis' : 'Manual'}] ${dineType} | Mangkuk #${bowlNumber.trim()} | Kuah: ${brothType} | Pedas: ${spicySummaryLabel}${
+              notes.trim() ? ` | Catatan: ${notes.trim()}` : ''
+            }`,
       });
 
       if (recordMode === 'auto' && selectedAutoBowlId) {
@@ -600,7 +660,14 @@ export const CashierRecordView: React.FC<CashierRecordViewProps> = ({
         refreshBowlOrders();
       }
 
+      refreshTransactions();
       setLastCreatedTransaction(newTx);
+      setReceiptModalTitle(
+        newTx.status === 'Belum Bayar'
+          ? `Tiket Dapur · Open Bill (${resolvedGroupTab})`
+          : 'Struk Transaksi Kasir'
+      );
+      setReceiptAutoPrint(true);
       setCreatedInvoice(newTx.invoiceNumber);
       onOrderCreated();
       setStep('completed');
@@ -611,11 +678,14 @@ export const CashierRecordView: React.FC<CashierRecordViewProps> = ({
     }
   };
 
-  const handleResetToStart = () => {
+  const handleResetToStart = (preserveGroupTab?: string) => {
     setLastCreatedTransaction(null);
     setIsReceiptModalOpen(false);
+    setIsDrinkOnlyMode(false);
     setBowlNumber('');
-    setCustomerName('');
+    setCustomerName(preserveGroupTab || '');
+    setGroupTabName(preserveGroupTab || '');
+    setBillMode('open_bill');
     setDineType('Makan di Sini');
     setSpicyLevel(2);
     setSpicyRequestText('');
@@ -632,7 +702,74 @@ export const CashierRecordView: React.FC<CashierRecordViewProps> = ({
     setCreatedInvoice('');
     setErrorMsg('');
     refreshBowlOrders();
+    refreshTransactions();
     setStep('select_mode');
+  };
+
+  const handleSettleGroup = async (group: OpenBillGroup, onlySelected = false) => {
+    if (isSettlingBill) return;
+    const txIds = onlySelected
+      ? group.transactions.filter((tx) => selectedTxIds[tx.id]).map((tx) => tx.id)
+      : group.transactions.map((tx) => tx.id);
+
+    if (txIds.length === 0) {
+      setErrorMsg('Pilih minimal 1 mangkuk/nota untuk dibayar.');
+      return;
+    }
+
+    setIsSettlingBill(true);
+    setErrorMsg('');
+    try {
+      const res = await settleOpenBillTransactions(txIds, 'Tunai');
+      refreshTransactions();
+      onOrderCreated();
+      setSelectedTxIds((prev) => {
+        const next = { ...prev };
+        txIds.forEach((id) => delete next[id]);
+        return next;
+      });
+      if (res.receiptTx) {
+        setLastCreatedTransaction(res.receiptTx);
+        setReceiptModalTitle(`Struk Rekap Lunas · ${group.groupTabName}`);
+        setReceiptAutoPrint(false);
+        setIsReceiptModalOpen(true);
+      }
+    } catch {
+      setErrorMsg('Gagal menyelesaikan pembayaran Open Bill.');
+    } finally {
+      setIsSettlingBill(false);
+    }
+  };
+
+  const handleSaveExtraDrinksToGroup = async (groupName: string) => {
+    if (isAddingDrink) return;
+    const drinksToAdd = activeDrinkCatalog
+      .filter((d) => (addDrinkQty[d.id] || 0) > 0)
+      .map((d) => ({
+        id: d.id,
+        name: d.name,
+        price: d.price,
+        qty: addDrinkQty[d.id],
+      }));
+
+    if (drinksToAdd.length === 0) {
+      setErrorMsg('Pilih minimal 1 minuman untuk ditambahkan.');
+      return;
+    }
+
+    setIsAddingDrink(true);
+    setErrorMsg('');
+    try {
+      await addDrinksToOpenBill(groupName, drinksToAdd);
+      refreshTransactions();
+      onOrderCreated();
+      setAddDrinkGroupTarget(null);
+      setAddDrinkQty({});
+    } catch {
+      setErrorMsg('Gagal menambahkan minuman ke Open Bill.');
+    } finally {
+      setIsAddingDrink(false);
+    }
   };
 
   const filteredDrinks = activeDrinkCatalog.filter(
@@ -826,6 +963,370 @@ export const CashierRecordView: React.FC<CashierRecordViewProps> = ({
                     <ArrowRight className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0 group-hover:translate-x-0.5 transition-transform" />
                   </div>
                 </button>
+              </div>
+
+              {/* Opsi 2b: Minuman Saja (Tanpa Seblak) */}
+              <button
+                type="button"
+                onClick={() => {
+                  setIsDrinkOnlyMode(true);
+                  setRecordMode('manual');
+                  setBowlNumber('-');
+                  setCustomerName('Pembeli Minuman');
+                  setBillMode('paid_now');
+                  setGroupTabName('');
+                  setSelectedToppings({});
+                  setSelectedDrinks({});
+                  setWantsDrink(true);
+                  setErrorMsg('');
+                  setStep('select_drink');
+                }}
+                className="w-full p-4 sm:p-5 rounded-2xl border-2 border-cyan-200 dark:border-cyan-800/70 hover:border-cyan-500 bg-cyan-50/70 dark:bg-cyan-950/25 hover:bg-cyan-100/60 dark:hover:bg-cyan-950/40 text-left flex items-center justify-between gap-3 transition group cursor-pointer"
+              >
+                <div className="flex items-center gap-3.5 min-w-0">
+                  <div className="w-11 h-11 sm:w-12 sm:h-12 rounded-xl bg-cyan-600 text-white flex items-center justify-center shadow-sm shadow-cyan-600/20 shrink-0">
+                    <CupSoda className="w-5 h-5 sm:w-6 sm:h-6" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <h3 className="text-sm sm:text-base font-black text-stone-900 dark:text-stone-100">
+                        Minuman Saja (Tanpa Seblak)
+                      </h3>
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-cyan-500/15 text-cyan-800 dark:text-cyan-300 border border-cyan-300/70 dark:border-cyan-700/60">
+                        Cepat · Potong Stok
+                      </span>
+                    </div>
+                    <p className="text-[11px] sm:text-xs text-stone-600 dark:text-stone-400 truncate mt-0.5">
+                      Catat pembelian minuman tanpa mangkuk seblak agar stok minuman di database tetap akurat.
+                    </p>
+                  </div>
+                </div>
+                <ArrowRight className="w-4 h-4 sm:w-5 sm:h-5 text-cyan-600 dark:text-cyan-400 shrink-0 group-hover:translate-x-0.5 transition-transform" />
+              </button>
+
+              {/* Opsi 3: Tagihan Terbuka (Open Bill Grup / Meja - Bayar Setelah Makan) */}
+              <button
+                type="button"
+                onClick={() => {
+                  refreshTransactions();
+                  setStep('open_bills');
+                }}
+                className="w-full p-4 sm:p-5 rounded-2xl border-2 border-amber-200 dark:border-amber-800/70 hover:border-amber-500 bg-amber-50/70 dark:bg-amber-950/25 hover:bg-amber-100/60 dark:hover:bg-amber-950/40 text-left flex items-center justify-between gap-3 transition group cursor-pointer"
+              >
+                <div className="flex items-center gap-3.5 min-w-0">
+                  <div className="w-11 h-11 sm:w-12 sm:h-12 rounded-xl bg-amber-500 text-white flex items-center justify-center shadow-sm shadow-amber-500/20 shrink-0">
+                    <Users className="w-5 h-5 sm:w-6 sm:h-6" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <h3 className="text-sm sm:text-base font-black text-stone-900 dark:text-stone-100">
+                        Tagihan Terbuka (Open Bill / Grup)
+                      </h3>
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-300/70 dark:border-amber-700/60">
+                        {openBillGroups.length} Grup Belum Bayar
+                      </span>
+                    </div>
+                    <p className="text-[11px] sm:text-xs text-stone-600 dark:text-stone-400 truncate mt-0.5">
+                      {openBillGroups.length > 0
+                        ? `Total tagihan aktif: ${formatRupiah(
+                            openBillGroups.reduce((s, g) => s + g.totalAmount, 0)
+                          )} · Klik untuk lihat, tambah minuman, atau bayar di akhir`
+                        : 'Gabungkan beberapa mangkuk 1 keluarga/meja untuk dibayar sekaligus setelah makan.'}
+                    </p>
+                  </div>
+                </div>
+                <ArrowRight className="w-4 h-4 sm:w-5 sm:h-5 text-amber-600 dark:text-amber-400 shrink-0 group-hover:translate-x-0.5 transition-transform" />
+              </button>
+            </motion.div>
+          )}
+
+          {/* ==================== STEP OPEN BILLS: KELOLA & BAYAR TAGIHAN GRUP ==================== */}
+          {step === 'open_bills' && (
+            <motion.div
+              key="step-open-bills"
+              initial={{ opacity: 0, y: 12 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -12 }}
+              transition={{ duration: 0.2 }}
+              className="space-y-4"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => setStep('select_mode')}
+                  className="py-2 px-3.5 rounded-xl bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-800 text-xs font-bold text-stone-700 dark:text-stone-300 hover:bg-stone-50 dark:hover:bg-stone-800 shadow-xs flex items-center gap-1.5 transition cursor-pointer"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5 text-orange-600" />
+                  <span>Kembali ke Menu Kasir</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={refreshTransactions}
+                  className="py-2 px-3.5 rounded-xl bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-800 text-xs font-bold text-stone-700 dark:text-stone-300 hover:bg-stone-50 dark:hover:bg-stone-800 shadow-xs flex items-center gap-1.5 transition cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5 text-amber-600" />
+                  <span>Refresh Tagihan</span>
+                </button>
+              </div>
+
+              <div className="bg-white dark:bg-stone-900 rounded-3xl border border-stone-200 dark:border-stone-800 shadow-sm p-5 sm:p-7 space-y-5">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-stone-100 dark:border-stone-800">
+                  <div>
+                    <span className="text-[11px] font-black uppercase tracking-wider text-amber-600 dark:text-amber-400">
+                      Bayar Setelah Makan · Rekap Otomatis
+                    </span>
+                    <h2 className="text-lg sm:text-2xl font-black text-stone-900 dark:text-stone-100">
+                      Daftar Tagihan Terbuka ({openBillGroups.length} Grup)
+                    </h2>
+                  </div>
+                  {openBillGroups.length > 0 && (
+                    <div className="px-4 py-2 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 text-right">
+                      <span className="text-[10px] font-bold text-amber-700 dark:text-amber-300 block">
+                        TOTAL BELUM BAYAR
+                      </span>
+                      <span className="text-base sm:text-lg font-black text-amber-700 dark:text-amber-300 tabular-nums">
+                        {formatRupiah(openBillGroups.reduce((s, g) => s + g.totalAmount, 0))}
+                      </span>
+                    </div>
+                  )}
+                </div>
+
+                {openBillGroups.length === 0 ? (
+                  <div className="py-12 text-center space-y-3">
+                    <div className="w-14 h-14 rounded-2xl bg-stone-100 dark:bg-stone-800 text-stone-400 flex items-center justify-center mx-auto">
+                      <Receipt className="w-7 h-7" />
+                    </div>
+                    <p className="text-sm font-black text-stone-700 dark:text-stone-300">
+                      Belum Ada Tagihan Terbuka
+                    </p>
+                    <p className="text-xs text-stone-500 dark:text-stone-400 max-w-sm mx-auto">
+                      Saat mencatat mangkuk baru, pilih mode <strong>Open Bill (Bayar Setelah Makan)</strong> agar semua mangkuk dalam 1 keluarga tergabung di sini.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {openBillGroups.map((group) => {
+                      const groupKey = group.groupTabName.toLowerCase();
+                      const isExpanded = expandedGroupKey === groupKey;
+                      const selectedInGroup = group.transactions.filter((t) => selectedTxIds[t.id]);
+                      const selectedSum = selectedInGroup.reduce((s, t) => s + t.totalAmount, 0);
+
+                      return (
+                        <div
+                          key={groupKey}
+                          className="rounded-2xl border border-stone-200 dark:border-stone-800 bg-stone-50/70 dark:bg-stone-800/40 overflow-hidden"
+                        >
+                          <div className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                            <div
+                              onClick={() =>
+                                setExpandedGroupKey(isExpanded ? null : groupKey)
+                              }
+                              className="flex items-center gap-3 min-w-0 cursor-pointer flex-1"
+                            >
+                              <div className="w-11 h-11 rounded-xl bg-amber-500/15 text-amber-700 dark:text-amber-300 font-black flex items-center justify-center shrink-0">
+                                <Users className="w-5 h-5" />
+                              </div>
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <h3 className="text-sm sm:text-base font-black text-stone-900 dark:text-stone-100 truncate">
+                                    {group.groupTabName}
+                                  </h3>
+                                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-orange-100 dark:bg-orange-950/60 text-orange-700 dark:text-orange-300">
+                                    {group.bowlCount} Mangkuk · {group.transactions.length} Nota
+                                  </span>
+                                </div>
+                                <p className="text-xs text-stone-500 dark:text-stone-400 mt-0.5">
+                                  Klik untuk rincian mangkuk &amp; pisah bayar
+                                </p>
+                              </div>
+                            </div>
+
+                            <div className="flex items-center justify-between sm:justify-end gap-2.5 shrink-0">
+                              <div className="text-left sm:text-right mr-1">
+                                <span className="text-[10px] font-bold text-stone-400 block">
+                                  TOTAL GRUP
+                                </span>
+                                <span className="text-base sm:text-lg font-black text-orange-600 dark:text-orange-400 tabular-nums">
+                                  {formatRupiah(group.totalAmount)}
+                                </span>
+                              </div>
+
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setAddDrinkGroupTarget(
+                                    addDrinkGroupTarget === group.groupTabName
+                                      ? null
+                                      : group.groupTabName
+                                  );
+                                  setAddDrinkQty({});
+                                }}
+                                className="py-2 px-3 rounded-xl bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-700 text-xs font-bold text-stone-700 dark:text-stone-200 hover:bg-stone-100 dark:hover:bg-stone-800 flex items-center gap-1.5 cursor-pointer"
+                              >
+                                <CupSoda className="w-3.5 h-3.5 text-orange-600" />
+                                <span>+ Minum</span>
+                              </button>
+
+                              <button
+                                type="button"
+                                disabled={isSettlingBill}
+                                onClick={() => handleSettleGroup(group, false)}
+                                className="py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black flex items-center gap-1.5 shadow-sm shadow-emerald-600/20 cursor-pointer disabled:opacity-50"
+                              >
+                                <Wallet className="w-3.5 h-3.5" />
+                                <span>Bayar Semua</span>
+                              </button>
+                            </div>
+                          </div>
+
+                          {/* Panel Tambah Minuman Tengah Makan */}
+                          {addDrinkGroupTarget === group.groupTabName && (
+                            <div className="px-4 pb-4 pt-2 border-t border-stone-200/80 dark:border-stone-700/70 bg-white/80 dark:bg-stone-900/60 space-y-3">
+                              <div className="flex items-center justify-between">
+                                <span className="text-xs font-black text-stone-800 dark:text-stone-200">
+                                  Tambah Minuman ke Tagihan {group.groupTabName}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => setAddDrinkGroupTarget(null)}
+                                  className="text-xs font-bold text-stone-400 hover:text-stone-700 cursor-pointer"
+                                >
+                                  Tutup
+                                </button>
+                              </div>
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                {activeDrinkCatalog
+                                  .filter((d) => (d.stock ?? 50) > 0)
+                                  .map((drink) => {
+                                    const q = addDrinkQty[drink.id] || 0;
+                                    return (
+                                      <div
+                                        key={drink.id}
+                                        className="p-2.5 rounded-xl border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-800 flex items-center justify-between gap-2"
+                                      >
+                                        <div className="min-w-0">
+                                          <span className="text-xs font-bold text-stone-900 dark:text-stone-100 block truncate">
+                                            {drink.name}
+                                          </span>
+                                          <span className="text-[11px] font-bold text-orange-600">
+                                            {formatRupiah(drink.price)}
+                                          </span>
+                                        </div>
+                                        <div className="flex items-center gap-1.5 shrink-0">
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              setAddDrinkQty((prev) => ({
+                                                ...prev,
+                                                [drink.id]: Math.max(0, (prev[drink.id] || 0) - 1),
+                                              }))
+                                            }
+                                            className="w-7 h-7 rounded-lg bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-700 flex items-center justify-center cursor-pointer"
+                                          >
+                                            <Minus className="w-3 h-3" />
+                                          </button>
+                                          <span className="w-5 text-center text-xs font-black tabular-nums">
+                                            {q}
+                                          </span>
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              setAddDrinkQty((prev) => ({
+                                                ...prev,
+                                                [drink.id]: Math.min(
+                                                  drink.stock ?? 50,
+                                                  (prev[drink.id] || 0) + 1
+                                                ),
+                                              }))
+                                            }
+                                            className="w-7 h-7 rounded-lg bg-orange-600 text-white flex items-center justify-center cursor-pointer"
+                                          >
+                                            <Plus className="w-3 h-3" />
+                                          </button>
+                                        </div>
+                                      </div>
+                                    );
+                                  })}
+                              </div>
+                              <button
+                                type="button"
+                                disabled={isAddingDrink}
+                                onClick={() => handleSaveExtraDrinksToGroup(group.groupTabName)}
+                                className="w-full py-2.5 rounded-xl bg-orange-600 hover:bg-orange-700 text-white text-xs font-black cursor-pointer disabled:opacity-50"
+                              >
+                                {isAddingDrink
+                                  ? 'Menyimpan...'
+                                  : 'Simpan Tambahan Minuman ke Open Bill'}
+                              </button>
+                            </div>
+                          )}
+
+                          {/* Rincian Nota / Mangkuk dalam Grup (Bisa Split Bayar) */}
+                          {isExpanded && (
+                            <div className="px-4 pb-4 pt-3 border-t border-stone-200/80 dark:border-stone-700/70 space-y-2.5">
+                              {group.transactions.map((tx) => {
+                                const isChecked = Boolean(selectedTxIds[tx.id]);
+                                return (
+                                  <div
+                                    key={tx.id}
+                                    onClick={() =>
+                                      setSelectedTxIds((prev) => ({
+                                        ...prev,
+                                        [tx.id]: !prev[tx.id],
+                                      }))
+                                    }
+                                    className={`p-3 rounded-xl border flex items-start justify-between gap-3 cursor-pointer transition ${
+                                      isChecked
+                                        ? 'bg-emerald-50/70 dark:bg-emerald-950/30 border-emerald-400'
+                                        : 'bg-white dark:bg-stone-900 border-stone-200 dark:border-stone-700'
+                                    }`}
+                                  >
+                                    <div className="flex items-start gap-2.5 min-w-0">
+                                      <div className="mt-0.5 text-emerald-600 shrink-0">
+                                        {isChecked ? (
+                                          <CheckSquare className="w-4 h-4" />
+                                        ) : (
+                                          <Square className="w-4 h-4 text-stone-400" />
+                                        )}
+                                      </div>
+                                      <div className="min-w-0">
+                                        <span className="text-xs font-black text-stone-900 dark:text-stone-100 block truncate">
+                                          {tx.customerName || tx.invoiceNumber}
+                                        </span>
+                                        <span className="text-[11px] text-stone-500 dark:text-stone-400 block">
+                                          {tx.items.map((it) => it.menuItemName).join(', ')}
+                                        </span>
+                                      </div>
+                                    </div>
+                                    <span className="text-xs font-black text-stone-900 dark:text-stone-100 tabular-nums shrink-0">
+                                      {formatRupiah(tx.totalAmount)}
+                                    </span>
+                                  </div>
+                                );
+                              })}
+
+                              {selectedInGroup.length > 0 && (
+                                <button
+                                  type="button"
+                                  disabled={isSettlingBill}
+                                  onClick={() => handleSettleGroup(group, true)}
+                                  className="w-full py-2.5 px-4 rounded-xl bg-stone-900 dark:bg-white text-white dark:text-stone-900 text-xs font-black flex items-center justify-center gap-2 cursor-pointer"
+                                >
+                                  <Wallet className="w-3.5 h-3.5" />
+                                  <span>
+                                    Bayar Terpilih ({selectedInGroup.length} Nota ·{' '}
+                                    {formatRupiah(selectedSum)})
+                                  </span>
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             </motion.div>
           )}
@@ -1420,7 +1921,7 @@ export const CashierRecordView: React.FC<CashierRecordViewProps> = ({
               <div className="flex items-center justify-start">
                 <button
                   type="button"
-                  onClick={() => setStep('ask_drink')}
+                  onClick={() => setStep(isDrinkOnlyMode ? 'select_mode' : 'ask_drink')}
                   className="py-2 px-3.5 rounded-xl bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-800 text-xs font-bold text-stone-700 dark:text-stone-300 hover:bg-stone-50 dark:hover:bg-stone-800 shadow-xs flex items-center gap-1.5 transition cursor-pointer"
                 >
                   <ArrowLeft className="w-3.5 h-3.5 text-emerald-600" />
@@ -1431,13 +1932,17 @@ export const CashierRecordView: React.FC<CashierRecordViewProps> = ({
               <div className="bg-white dark:bg-stone-900 rounded-3xl border border-stone-200 dark:border-stone-800 shadow-sm p-5 sm:p-8 space-y-5 overflow-hidden">
                 <div className="text-center space-y-1 pb-4 border-b border-stone-100 dark:border-stone-800 max-w-md mx-auto">
                   <span className="text-xs font-bold text-emerald-600 dark:text-emerald-400 block">
-                    04. Katalog Minuman · Mangkuk #{bowlNumber}
+                    {isDrinkOnlyMode
+                      ? 'Mode Cepat · Minuman Saja (Tanpa Seblak)'
+                      : `04. Katalog Minuman · Mangkuk #${bowlNumber}`}
                   </span>
                   <h2 className="text-xl sm:text-2xl font-black text-stone-900 dark:text-stone-100">
                     Pilih Minuman Pembeli
                   </h2>
                   <p className="text-xs text-stone-500 dark:text-stone-400">
-                    Setelah memilih minuman, Anda akan masuk ke fase Hitung Topping.
+                    {isDrinkOnlyMode
+                      ? 'Pilih minuman yang dibeli lalu langsung lanjut ke konfirmasi & potong stok.'
+                      : 'Setelah memilih minuman, Anda akan masuk ke fase Hitung Topping.'}
                   </p>
                 </div>
 
@@ -1501,7 +2006,15 @@ export const CashierRecordView: React.FC<CashierRecordViewProps> = ({
                         </div>
 
                         <div className="p-3 sm:p-4 pt-0">
-                          {qty === 0 ? (
+                          {(drink.stock ?? 50) <= 0 ? (
+                            <button
+                              type="button"
+                              disabled
+                              className="w-full py-2.5 px-2.5 rounded-xl bg-stone-200 dark:bg-stone-800 text-stone-500 dark:text-stone-400 font-bold text-xs cursor-not-allowed"
+                            >
+                              Stok Habis
+                            </button>
+                          ) : qty === 0 ? (
                             <button
                               type="button"
                               onClick={() => updateDrinkQty(drink.id, 1)}
@@ -1547,28 +2060,43 @@ export const CashierRecordView: React.FC<CashierRecordViewProps> = ({
                     </span>
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 w-full">
+                  {isDrinkOnlyMode ? (
                     <button
                       type="button"
+                      disabled={totalDrinkCount === 0}
                       onClick={() => {
-                        setSelectedDrinks({});
-                        setWantsDrink(false);
-                        setStep('count_toppings');
+                        setErrorMsg('');
+                        setStep('confirmation');
                       }}
-                      className="w-full py-3 px-4 rounded-2xl border border-stone-200 dark:border-stone-700 text-xs sm:text-sm font-bold text-stone-700 dark:text-stone-300 hover:bg-stone-100 dark:hover:bg-stone-800 transition cursor-pointer text-center"
+                      className="w-full py-3.5 px-4 rounded-2xl bg-orange-600 hover:bg-orange-700 disabled:opacity-50 disabled:cursor-not-allowed text-white font-black text-xs sm:text-sm shadow-md shadow-orange-600/20 flex items-center justify-center gap-2 transition cursor-pointer"
                     >
-                      Lanjut Tanpa Minuman
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => setStep('count_toppings')}
-                      className="w-full py-3.5 px-4 rounded-2xl bg-orange-600 hover:bg-orange-700 text-white font-black text-xs sm:text-sm shadow-md shadow-orange-600/20 flex items-center justify-center gap-2 transition cursor-pointer"
-                    >
-                      <span>Lanjut Hitung Topping</span>
+                      <span>Lanjut ke Konfirmasi · {formatRupiah(totalDrinkPrice)}</span>
                       <ArrowRight className="w-4 h-4 shrink-0" />
                     </button>
-                  </div>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 w-full">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedDrinks({});
+                          setWantsDrink(false);
+                          setStep('count_toppings');
+                        }}
+                        className="w-full py-3 px-4 rounded-2xl border border-stone-200 dark:border-stone-700 text-xs sm:text-sm font-bold text-stone-700 dark:text-stone-300 hover:bg-stone-100 dark:hover:bg-stone-800 transition cursor-pointer text-center"
+                      >
+                        Lanjut Tanpa Minuman
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setStep('count_toppings')}
+                        className="w-full py-3.5 px-4 rounded-2xl bg-orange-600 hover:bg-orange-700 text-white font-black text-xs sm:text-sm shadow-md shadow-orange-600/20 flex items-center justify-center gap-2 transition cursor-pointer"
+                      >
+                        <span>Lanjut Hitung Topping</span>
+                        <ArrowRight className="w-4 h-4 shrink-0" />
+                      </button>
+                    </div>
+                  )}
                 </div>
               </div>
             </motion.div>
@@ -1836,12 +2364,12 @@ export const CashierRecordView: React.FC<CashierRecordViewProps> = ({
                   type="button"
                   onClick={() => {
                     setIsEditingReceipt(false);
-                    setStep('count_toppings');
+                    setStep(isDrinkOnlyMode ? 'select_drink' : 'count_toppings');
                   }}
                   className="py-2 px-3.5 rounded-xl bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-800 text-xs font-bold text-stone-700 dark:text-stone-300 hover:bg-stone-50 dark:hover:bg-stone-800 shadow-xs flex items-center gap-1.5 transition cursor-pointer"
                 >
                   <ArrowLeft className="w-3.5 h-3.5 text-orange-600" />
-                  <span>Kembali ke Hitung Topping</span>
+                  <span>{isDrinkOnlyMode ? 'Kembali ke Pilih Minuman' : 'Kembali ke Hitung Topping'}</span>
                 </button>
               </div>
 
@@ -1885,21 +2413,23 @@ export const CashierRecordView: React.FC<CashierRecordViewProps> = ({
 
                   {/* Identitas & Penyajian */}
                   <div className="space-y-2 pb-4 border-b-2 border-dashed border-stone-300 dark:border-stone-700">
-                    <div className="flex items-center justify-between gap-3">
-                      <span className="text-stone-500 dark:text-stone-400">NO. MANGKUK</span>
-                      {isEditingReceipt ? (
-                        <input
-                          type="text"
-                          value={bowlNumber}
-                          onChange={(e) => setBowlNumber(e.target.value)}
-                          className="w-36 text-right font-bold py-1 px-2 rounded-lg border border-orange-400 bg-white dark:bg-stone-800 font-sans"
-                        />
-                      ) : (
-                        <span className="font-black text-orange-600 dark:text-orange-400">
-                          #{bowlNumber}
-                        </span>
-                      )}
-                    </div>
+                    {!isDrinkOnlyMode && (
+                      <div className="flex items-center justify-between gap-3">
+                        <span className="text-stone-500 dark:text-stone-400">NO. MANGKUK</span>
+                        {isEditingReceipt ? (
+                          <input
+                            type="text"
+                            value={bowlNumber}
+                            onChange={(e) => setBowlNumber(e.target.value)}
+                            className="w-36 text-right font-bold py-1 px-2 rounded-lg border border-orange-400 bg-white dark:bg-stone-800 font-sans"
+                          />
+                        ) : (
+                          <span className="font-black text-orange-600 dark:text-orange-400">
+                            #{bowlNumber}
+                          </span>
+                        )}
+                      </div>
+                    )}
 
                     <div className="flex items-center justify-between gap-3">
                       <span className="text-stone-500 dark:text-stone-400">NAMA PEMESAN</span>
@@ -1924,12 +2454,14 @@ export const CashierRecordView: React.FC<CashierRecordViewProps> = ({
                       </span>
                     </div>
 
-                    <div className="flex items-center justify-between gap-3">
-                      <span className="text-stone-500 dark:text-stone-400">RACIKAN KUAH</span>
-                      <span className="font-bold text-stone-900 dark:text-stone-100 text-right">
-                        Kuah {brothType} · {selectedSpicyDisplay}
-                      </span>
-                    </div>
+                    {!isDrinkOnlyMode && (
+                      <div className="flex items-center justify-between gap-3">
+                        <span className="text-stone-500 dark:text-stone-400">RACIKAN KUAH</span>
+                        <span className="font-bold text-stone-900 dark:text-stone-100 text-right">
+                          Kuah {brothType} · {selectedSpicyDisplay}
+                        </span>
+                      </div>
+                    )}
 
                     {notes.trim() && (
                       <div className="flex items-center justify-between gap-3">
@@ -1942,9 +2474,10 @@ export const CashierRecordView: React.FC<CashierRecordViewProps> = ({
                   </div>
 
                   {/* Rincian Topping yang Dihitung Kasir */}
-                  <div className="space-y-2 pb-4 border-b-2 border-dashed border-stone-300 dark:border-stone-700">
-                    <div className="flex items-center justify-between text-[11px] font-bold uppercase tracking-wider text-stone-400 dark:text-stone-500">
-                      <span>RINCIAN TOPPING ({totalToppingCount} PCS)</span>
+                  {!isDrinkOnlyMode && (
+                    <div className="space-y-2 pb-4 border-b-2 border-dashed border-stone-300 dark:border-stone-700">
+                      <div className="flex items-center justify-between text-[11px] font-bold uppercase tracking-wider text-stone-400 dark:text-stone-500">
+                        <span>RINCIAN TOPPING ({totalToppingCount} PCS)</span>
                       <span>SUBTOTAL</span>
                     </div>
 
@@ -1967,8 +2500,9 @@ export const CashierRecordView: React.FC<CashierRecordViewProps> = ({
                             </div>
                           );
                         })}
+                      </div>
                     </div>
-                  </div>
+                  )}
 
                   {/* Rincian Minuman */}
                   <div className="space-y-2 pb-4 border-b-2 border-dashed border-stone-300 dark:border-stone-700">
@@ -2011,10 +2545,12 @@ export const CashierRecordView: React.FC<CashierRecordViewProps> = ({
                     <div className="p-4 rounded-2xl bg-orange-50 dark:bg-orange-950/40 border border-orange-200 dark:border-orange-900/60 flex items-center justify-between">
                       <div>
                         <span className="text-[11px] font-bold text-orange-800 dark:text-orange-300 block">
-                          TOTAL TAGIHAN MANGKUK #{bowlNumber}
+                          {isDrinkOnlyMode ? 'TOTAL TAGIHAN MINUMAN' : `TOTAL TAGIHAN MANGKUK #${bowlNumber}`}
                         </span>
                         <span className="text-xs text-stone-500 dark:text-stone-400">
-                          {totalToppingCount} Topping + {totalDrinkCount} Minuman
+                          {isDrinkOnlyMode
+                            ? `${totalDrinkCount} Minuman`
+                            : `${totalToppingCount} Topping + ${totalDrinkCount} Minuman`}
                         </span>
                       </div>
                       <span className="text-xl sm:text-2xl font-black text-orange-600 dark:text-orange-400 tabular-nums">
@@ -2027,6 +2563,78 @@ export const CashierRecordView: React.FC<CashierRecordViewProps> = ({
                         {errorMsg}
                       </div>
                     )}
+
+                    {/* Skema Tagihan: Open Bill (Bayar Setelah Makan) vs Lunas Sekarang */}
+                    <div className="p-3.5 rounded-2xl bg-stone-50 dark:bg-stone-800/60 border border-stone-200 dark:border-stone-700 space-y-3">
+                      <span className="text-[11px] font-black uppercase tracking-wider text-stone-500 dark:text-stone-400 block">
+                        Skema Pembayaran Mangkuk Ini
+                      </span>
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setBillMode('open_bill')}
+                          className={`py-2.5 px-3 rounded-xl text-xs font-black border transition cursor-pointer ${
+                            billMode === 'open_bill'
+                              ? 'bg-amber-500 text-white border-amber-500 shadow-xs'
+                              : 'bg-white dark:bg-stone-900 text-stone-700 dark:text-stone-300 border-stone-200 dark:border-stone-700'
+                          }`}
+                        >
+                          Open Bill (Bayar Akhir)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setBillMode('paid_now')}
+                          className={`py-2.5 px-3 rounded-xl text-xs font-black border transition cursor-pointer ${
+                            billMode === 'paid_now'
+                              ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
+                              : 'bg-white dark:bg-stone-900 text-stone-700 dark:text-stone-300 border-stone-200 dark:border-stone-700'
+                          }`}
+                        >
+                          Langsung Lunas
+                        </button>
+                      </div>
+
+                      {billMode === 'open_bill' && (
+                        <div className="space-y-2 pt-1">
+                          <label className="text-[11px] font-bold text-stone-600 dark:text-stone-300 block">
+                            Nama Grup / No. Meja (untuk gabung tagihan keluarga)
+                          </label>
+                          <input
+                            type="text"
+                            value={groupTabName}
+                            onChange={(e) => setGroupTabName(e.target.value)}
+                            placeholder={`Default: ${customerName.trim() || `Mangkuk #${bowlNumber}`}`}
+                            maxLength={80}
+                            className="w-full text-xs font-bold py-2 px-3 rounded-xl border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-900 dark:text-stone-100 focus:outline-none focus:border-amber-500"
+                          />
+
+                          {openBillGroups.length > 0 && (
+                            <div className="space-y-1">
+                              <span className="text-[10px] font-bold text-stone-400 block">
+                                Gabung ke Grup Aktif (1x Klik):
+                              </span>
+                              <div className="flex flex-wrap gap-1.5">
+                                {openBillGroups.slice(0, 8).map((g) => (
+                                  <button
+                                    key={g.groupTabName}
+                                    type="button"
+                                    onClick={() => setGroupTabName(g.groupTabName)}
+                                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer transition ${
+                                      groupTabName.trim().toLowerCase() ===
+                                      g.groupTabName.toLowerCase()
+                                        ? 'bg-amber-500 text-white border-amber-500'
+                                        : 'bg-white dark:bg-stone-900 text-stone-700 dark:text-stone-300 border-stone-200 dark:border-stone-700 hover:border-amber-400'
+                                    }`}
+                                  >
+                                    + {g.groupTabName} ({g.bowlCount})
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
 
                     <button
                       type="button"
@@ -2042,7 +2650,11 @@ export const CashierRecordView: React.FC<CashierRecordViewProps> = ({
                       ) : (
                         <>
                           <CheckCircle2 className="w-5 h-5 shrink-0" />
-                          <span>Konfirmasi &amp; Selesaikan Pencatatan Kasir</span>
+                          <span>
+                            {billMode === 'open_bill'
+                              ? 'Simpan ke Open Bill & Cetak Tiket Dapur'
+                              : 'Konfirmasi & Selesaikan Pencatatan Kasir'}
+                          </span>
                         </>
                       )}
                     </button>
@@ -2089,14 +2701,27 @@ export const CashierRecordView: React.FC<CashierRecordViewProps> = ({
 
               <div className="space-y-2">
                 <span className="text-xs font-extrabold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">
-                  Transaksi Tercatat · {createdInvoice}
+                  {lastCreatedTransaction?.status === 'Belum Bayar'
+                    ? `Tiket Dapur · Open Bill (${lastCreatedTransaction.groupTabName})`
+                    : `Transaksi Tercatat · ${createdInvoice}`}
                 </span>
                 <h2 className="text-2xl sm:text-4xl font-black text-stone-900 dark:text-stone-100">
-                  Pencatatan Kasir Selesai!
+                  {lastCreatedTransaction?.status === 'Belum Bayar'
+                    ? 'Masuk Open Bill & Siap Cetak ke Dapur!'
+                    : 'Pencatatan Kasir Selesai!'}
                 </h2>
                 <p className="text-xs sm:text-sm text-stone-500 dark:text-stone-400 max-w-md mx-auto leading-relaxed">
-                  Mangkuk <strong className="text-stone-800 dark:text-stone-200">#{bowlNumber}</strong> atas nama{' '}
-                  <strong className="text-stone-800 dark:text-stone-200">{customerName}</strong> telah berhasil dihitung ({totalToppingCount} topping) dan stok otomatis terpotong.
+                  {isDrinkOnlyMode ? (
+                    <>
+                      Pesanan <strong className="text-stone-800 dark:text-stone-200">Minuman Saja ({totalDrinkCount} item)</strong> atas nama{' '}
+                      <strong className="text-stone-800 dark:text-stone-200">{customerName || 'Pembeli Minuman'}</strong> telah tercatat dan stok minuman otomatis terpotong.
+                    </>
+                  ) : (
+                    <>
+                      Mangkuk <strong className="text-stone-800 dark:text-stone-200">#{bowlNumber}</strong> atas nama{' '}
+                      <strong className="text-stone-800 dark:text-stone-200">{customerName}</strong> telah berhasil dihitung ({totalToppingCount} topping) dan stok otomatis terpotong.
+                    </>
+                  )}
                 </p>
               </div>
 
@@ -2138,18 +2763,32 @@ export const CashierRecordView: React.FC<CashierRecordViewProps> = ({
                 </div>
               </div>
 
-              <div className="flex flex-col sm:flex-row items-center justify-center gap-3 pt-3">
+              <div className="flex flex-col sm:flex-row flex-wrap items-center justify-center gap-3 pt-3">
                 <button
                   type="button"
                   onClick={() => setIsReceiptModalOpen(true)}
                   className="w-full sm:w-auto py-3.5 px-6 rounded-2xl bg-stone-900 dark:bg-white text-white dark:text-stone-900 hover:bg-stone-800 dark:hover:bg-stone-100 font-black text-xs sm:text-sm shadow-lg flex items-center justify-center gap-2 transition cursor-pointer active:scale-98"
                 >
                   <Printer className="w-4 h-4 text-orange-400 dark:text-orange-600" />
-                  <span>Cetak Struk Thermal (58mm)</span>
+                  <span>
+                    {lastCreatedTransaction?.status === 'Belum Bayar'
+                      ? 'Cetak Tiket Dapur (58mm)'
+                      : 'Cetak Struk Thermal (58mm)'}
+                  </span>
                 </button>
+                {lastCreatedTransaction?.status === 'Belum Bayar' && lastCreatedTransaction.groupTabName && (
+                  <button
+                    type="button"
+                    onClick={() => handleResetToStart(lastCreatedTransaction.groupTabName)}
+                    className="w-full sm:w-auto py-3.5 px-6 rounded-2xl bg-amber-500 hover:bg-amber-600 text-white font-black text-xs sm:text-sm shadow-lg shadow-amber-500/20 flex items-center justify-center gap-2 transition cursor-pointer active:scale-98"
+                  >
+                    <Users className="w-4 h-4" />
+                    <span>+ Mangkuk Lain ({lastCreatedTransaction.groupTabName})</span>
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={handleResetToStart}
+                  onClick={() => handleResetToStart()}
                   className="w-full sm:w-auto py-3.5 px-6 rounded-2xl bg-orange-600 hover:bg-orange-700 text-white font-black text-xs sm:text-sm shadow-lg shadow-orange-600/20 flex items-center justify-center gap-2 transition cursor-pointer active:scale-98"
                 >
                   <RotateCcw className="w-4 h-4" />
@@ -2346,7 +2985,8 @@ export const CashierRecordView: React.FC<CashierRecordViewProps> = ({
         <ReceiptModal
           transaction={lastCreatedTransaction}
           settings={settings}
-          title="Struk Transaksi Kasir"
+          title={receiptModalTitle}
+          autoPrint={receiptAutoPrint}
           onClose={() => setIsReceiptModalOpen(false)}
         />
       )}

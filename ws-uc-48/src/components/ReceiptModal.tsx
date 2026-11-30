@@ -329,33 +329,79 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
             id="printable-receipt"
             className="w-full max-w-[310px] bg-white dark:bg-stone-950 p-4 rounded-xl border border-dashed border-stone-400 dark:border-stone-700 font-sans text-xs text-stone-950 dark:text-stone-50 shadow-sm space-y-2.5"
           >
-            {/* 1. Detail Pelanggan & Pesanan */}
-            <div className="space-y-1 pb-2 border-b border-dashed border-stone-800 dark:border-stone-300 print:border-black text-xs font-bold">
-              <div className="flex justify-between">
-                <span>No. Mangkuk:</span>
-                <span className="text-right font-black">{bowlNumber}</span>
+            {/* Banner Status Open Bill / Lunas */}
+            {(transaction.groupTabName || transaction.status === 'Belum Bayar') && (
+              <div className="pb-2 border-b border-dashed border-stone-800 dark:border-stone-300 print:border-black text-center space-y-0.5">
+                <div className="text-[11px] font-black uppercase tracking-wider">
+                  {transaction.status === 'Belum Bayar'
+                    ? 'TIKET DAPUR · OPEN BILL'
+                    : 'REKAP OPEN BILL · LUNAS'}
+                </div>
+                {transaction.groupTabName && (
+                  <div className="text-xs font-extrabold">
+                    Grup/Meja: {transaction.groupTabName}
+                  </div>
+                )}
               </div>
-              <div className="flex justify-between">
-                <span>Pelanggan:</span>
-                <span className="text-right break-words max-w-[170px]">{cleanCustomerName}</span>
+            )}
+
+            {/* 1. Detail Pelanggan & Pesanan (untuk tiket per mangkuk atau minuman saja) */}
+            {transaction.notes?.includes('[REKAP_OPEN_BILL]') ? (
+              <div className="space-y-1.5 pb-2 border-b border-dashed border-stone-800 dark:border-stone-300 print:border-black text-xs font-bold">
+                <div className="uppercase tracking-wider text-[11px]">RINCIAN PESANAN GRUP:</div>
+                {transaction.items.map((it, idx) => (
+                  <div key={idx} className="flex justify-between gap-2">
+                    <span className="truncate">
+                      • {it.menuItemName}
+                      {it.quantity > 1 ? ` x${it.quantity}` : ''}
+                    </span>
+                    <span className="shrink-0 tabular-nums">{formatRupiah(it.subtotal)}</span>
+                  </div>
+                ))}
               </div>
-              <div className="flex justify-between">
-                <span>Makan di:</span>
-                <span>{dineType}</span>
+            ) : transaction.notes?.includes('[Minuman Saja]') ? (
+              <div className="space-y-1 pb-2 border-b border-dashed border-stone-800 dark:border-stone-300 print:border-black text-xs font-bold">
+                <div className="flex justify-between">
+                  <span>Jenis:</span>
+                  <span className="text-right font-black">Minuman Saja</span>
+                </div>
+                <div className="flex justify-between">
+                  <span>Pelanggan:</span>
+                  <span className="text-right break-words max-w-[170px]">{cleanCustomerName}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span>Penyajian:</span>
+                  <span>{dineType}</span>
+                </div>
               </div>
-              <div className="flex justify-between">
-                <span>Kuah:</span>
-                <span>{brothType}</span>
+            ) : (
+              <div className="space-y-1 pb-2 border-b border-dashed border-stone-800 dark:border-stone-300 print:border-black text-xs font-bold">
+                <div className="flex justify-between">
+                  <span>No. Mangkuk:</span>
+                  <span className="text-right font-black">{bowlNumber}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span>Pelanggan:</span>
+                  <span className="text-right break-words max-w-[170px]">{cleanCustomerName}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span>Makan di:</span>
+                  <span>{dineType}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span>Kuah:</span>
+                  <span>{brothType}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span>Pedas:</span>
+                  <span>{spicy}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span>Catatan:</span>
+                  <span className="text-right break-words max-w-[180px] italic">{customerNote || '-'}</span>
+                </div>
               </div>
-              <div className="flex justify-between">
-                <span>Pedas:</span>
-                <span>{spicy}</span>
-              </div>
-              <div className="flex justify-between">
-                <span>Catatan:</span>
-                <span className="text-right break-words max-w-[180px] italic">{customerNote || '-'}</span>
-              </div>
-            </div>
+            )}
 
             {/* 2. Daftar Topping */}
             <div className="py-1.5 border-b border-dashed border-stone-800 dark:border-stone-300 print:border-black text-xs font-bold space-y-1">

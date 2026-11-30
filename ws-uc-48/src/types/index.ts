@@ -87,6 +87,8 @@ export interface OrderItem {
 
 export type PaymentMethod = 'Tunai' | 'QRIS' | 'Transfer';
 
+export type TransactionStatus = 'Selesai' | 'Batal' | 'Belum Bayar';
+
 export interface Transaction {
   id: string;
   invoiceNumber: string;
@@ -97,8 +99,18 @@ export interface Transaction {
   paymentMethod: PaymentMethod;
   cashReceived?: number;
   change?: number;
-  status: 'Selesai' | 'Batal';
+  status: TransactionStatus;
+  groupTabName?: string;
+  paidAt?: string;
   notes?: string;
+}
+
+export interface OpenBillGroup {
+  groupTabName: string;
+  transactions: Transaction[];
+  totalAmount: number;
+  bowlCount: number;
+  latestDate: string;
 }
 
 export type TextScale = 'normal' | 'large' | 'xlarge';
